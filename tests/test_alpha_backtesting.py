@@ -235,6 +235,55 @@ def test_missing_bar_is_filled_for_cross_but_hidden_from_on_bars() -> None:
     assert trades[0].price == 100
 
 
+def statistics_for(net_pnls: list[float], capital: float = 1_000_000) -> dict:
+    engine: BacktestingEngine = new_engine(["rb2410.SHFE"], capital)
+    engine.annual_days = 240
+    count: int = len(net_pnls)
+    engine.daily_df = pl.DataFrame({
+        "date": [date(2024, 1, 2 + i) for i in range(count)],
+        "trade_count": [1] * count,
+        "turnover": [0.0] * count,
+        "commission": [0.0] * count,
+        "trading_pnl": [0.0] * count,
+        "holding_pnl": net_pnls,
+        "total_pnl": net_pnls,
+        "net_pnl": net_pnls,
+    })
+    return engine.calculate_statistics()
+
+
+def test_first_day_loss_counts_as_drawdown_from_capital() -> None:
+    statistics: dict = statistics_for([-100_000, 50_000])
+
+    assert statistics["max_drawdown"] == -100_000
+    assert round(statistics["max_ddpercent"], 6) == -10
+    assert statistics["max_drawdown_duration"] == 0
+    # Daily returns are -10% and +50000 / 900000.
+    assert round(statistics["daily_return"], 6) == round((-0.1 + 50_000 / 900_000) / 2 * 100, 6)
+    assert statistics["return_drawdown_ratio"] == -0.5
+
+
+def test_backtest_without_drawdown_has_statistics() -> None:
+    statistics: dict = statistics_for([10_000, 20_000, 5_000])
+
+    assert statistics["max_drawdown"] == 0
+    assert statistics["max_ddpercent"] == 0
+    assert statistics["return_drawdown_ratio"] == 0
+    assert round(statistics["daily_return"], 6) == round(
+        (0.01 + 20_000 / 1_010_000 + 5_000 / 1_030_000) / 3 * 100, 6
+    )
+
+
+@pytest.mark.parametrize("pnl", [-100.0, 0.0, 100.0])
+def test_single_day_statistics(pnl: float) -> None:
+    statistics = statistics_for([pnl], capital=1000)
+
+    assert statistics["daily_return"] == pytest.approx(pnl / 10)
+    assert statistics["max_drawdown"] == min(pnl, 0)
+    assert statistics["return_std"] == 0
+    assert statistics["sharpe_ratio"] == 0
+
+
 class StubBenchmarkLab:
     def __init__(self, benchmark_bars: list[BarData]) -> None:
         self.benchmark_bars: list[BarData] = benchmark_bars
@@ -322,23 +371,12 @@ def test_show_performance_does_not_double_count_commission(
         engine, benchmark_symbol, monkeypatch
     )
 
-    assert traces["Strategy"][0] is None
-    assert traces["Strategy"][1:] == pytest.approx([0.10, 0.05, 0.15])
-
-    assert traces["Strategy with Cost"][0] is None
-    assert traces["Strategy with Cost"][1:] == pytest.approx([0.08, 0.01, 0.10])
-
-    assert traces["Alpha"][0] is None
-    assert traces["Alpha"][1:] == pytest.approx([0.05, 0.00, 0.05])
-
-    assert traces["Alpha with Cost"][0] is None
-    assert traces["Alpha with Cost"][1:] == pytest.approx([0.03, -0.04, 0.00])
-
-    assert traces["Alpha Drawdown"][0] is None
-    assert traces["Alpha Drawdown"][1:] == pytest.approx([0.00, -0.05, 0.00])
-
-    assert traces["Alpha Drawdown with Cost"][0] is None
-    assert traces["Alpha Drawdown with Cost"][1:] == pytest.approx([0.00, -0.07, -0.03])
+    assert traces["Strategy"] == pytest.approx([0.0, 0.10, 0.05, 0.15])
+    assert traces["Strategy with Cost"] == pytest.approx([0.0, 0.08, 0.01, 0.10])
+    assert traces["Alpha"] == pytest.approx([0.0, 0.05, 0.00, 0.05])
+    assert traces["Alpha with Cost"] == pytest.approx([0.0, 0.03, -0.04, 0.00])
+    assert traces["Alpha Drawdown"] == pytest.approx([0.0, 0.00, -0.05, 0.00])
+    assert traces["Alpha Drawdown with Cost"] == pytest.approx([0.0, 0.00, -0.07, -0.03])
 
 
 def test_show_performance_end_to_end_reconciles_balance_net_return(
@@ -380,24 +418,52 @@ def test_show_performance_end_to_end_reconciles_balance_net_return(
         engine, benchmark_symbol, monkeypatch
     )
 
-    net_balance_cum_return: list[float | None] = (
-        engine.daily_df["balance"].pct_change().cum_sum().to_list()
-    )
+    net_balance_cum_return: list[float | None] = engine.daily_df["return"].cum_sum().to_list()
     expected_cost: list[float | None] = (
-        (engine.daily_df["commission"] / engine.daily_df["balance"].shift(1))
+        (engine.daily_df["commission"] / engine.daily_df["balance"].shift(1, fill_value=engine.capital))
         .cum_sum()
         .to_list()
     )
 
     # Strategy with Cost must equal cumulative net return derived from balance (single fee deduction).
-    assert traces["Strategy with Cost"][0] is None
-    assert traces["Strategy with Cost"][1:] == pytest.approx(net_balance_cum_return[1:])
+    assert traces["Strategy with Cost"] == pytest.approx(net_balance_cum_return)
 
     # Strategy (gross) minus Strategy with Cost (net) must equal cumulative cost.
     gross_minus_net: list[float] = [
         cast(float, g) - cast(float, n)
-        for g, n in zip(
-            traces["Strategy"][1:], traces["Strategy with Cost"][1:], strict=True
-        )
+        for g, n in zip(traces["Strategy"], traces["Strategy with Cost"], strict=True)
     ]
-    assert gross_minus_net == pytest.approx(expected_cost[1:])
+    assert gross_minus_net == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize("pnl, fee", [(5.0, 1.0), (-5.0, 0.0), (0.0, 1.0)])
+def test_performance_starts_from_initial_capital(
+    monkeypatch: pytest.MonkeyPatch, pnl: float, fee: float
+) -> None:
+    dt: datetime = datetime(2024, 1, 2)
+    benchmark: str = "000300.SSE"
+    bar: BarData = make_bar(benchmark, dt, 100, 100, 100, 100)
+    engine: BacktestingEngine = new_engine(["rb2410.SHFE"], capital=100)
+    engine.lab = cast(AlphaLab, StubBenchmarkLab([bar]))
+    engine.start = engine.end = dt
+    engine.interval = Interval.DAILY
+    engine.annual_days = 240
+    engine.daily_df = pl.DataFrame({
+        "date": [dt.date()],
+        "trade_count": [1],
+        "turnover": [50.0],
+        "commission": [fee],
+        "total_pnl": [pnl],
+        "net_pnl": [pnl - fee],
+    })
+    statistics: dict = engine.calculate_statistics()
+    traces: dict[str, list[float | None]] = capture_performance_traces(engine, benchmark, monkeypatch)
+
+    assert traces["Strategy"] == pytest.approx([pnl / 100])
+    assert traces["Strategy with Cost"] == pytest.approx([statistics["daily_return"] / 100])
+    assert traces["Benchmark"] == [0.0]
+    assert traces["Alpha"] == pytest.approx([pnl / 100])
+    assert traces["Alpha with Cost"] == pytest.approx([(pnl - fee) / 100])
+    assert traces["Turnover"] == [0.5]
+    assert traces["Alpha Drawdown"] == pytest.approx([min(pnl, 0) / 100])
+    assert traces["Alpha Drawdown with Cost"] == pytest.approx([min(pnl - fee, 0) / 100])
